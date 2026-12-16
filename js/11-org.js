@@ -4,6 +4,7 @@
 //   · 한 자리에 한 줄 — 자리로 이은 사업 줄은 지금 앉은 사람을 크게, 전 담당은 옆에 흐리게
 //   · 사람을 누르면 담당업무 · 사업 · 기준일, 자리가 있으면 「고치기 · 인사이동」
 //   서버: GAS OrgChart.js org_chart 한 벌(인증코드 로그인 세션). 한 번 받아 두고 화면에서 거른다. 고치기는 org_write.
+//   찾기 맨 아래 「기관 홈페이지 안내」(2026-12-16) — 버튼을 눌렀을 때만 org_guide 로 공식 홈페이지 부서 안내를 찾는다.
 //   ★이 저장소는 공개다 — 이름 · 번호 같은 데이터를 이 파일에 적지 않는다. 전부 서버에서 받아 온다.★
 //   전역 재사용: profile, APPS_SCRIPT_URL, APPS_SCRIPT_TOKEN, escapeHtml, toast, getSession.
 var OrgTab = (function () {
@@ -13,6 +14,7 @@ var OrgTab = (function () {
   var _q = '', _timer = null, _open = {}, _openP = {}, _all = null, _moreOrg = false;
   var STALE_DAYS = 90, OPEN_ALL = 70, SEARCH_MAX = 150;
   var NO_ORG = '기관 모름';
+  var _guide = Object.create(null);                     // 찾은 말 → { busy } · { d: 응답 } · { err }
 
   function _post(payload) {
     payload.token = APPS_SCRIPT_TOKEN;
@@ -236,7 +238,48 @@ var OrgTab = (function () {
     var h = pj.length ? '<div class="orgx-team">사업</div>' + _pjBtns(pj.slice(0, 8)) : '';
     if (n) h += '<div class="orgx-team">사람 ' + n + '명' + (n > SEARCH_MAX ? ' (' + SEARCH_MAX + '명만 보여요 — 낱말을 더해 보세요)' : '') + '</div>' + _treeHtml(rows.slice(0, SEARCH_MAX), 'q:', true);
     if (!h) h = '<div class="orgx-empty">맞는 곳이 없어요<br><span class="orgx-dim">낱말을 줄이거나 다른 말로 찾아 보세요. 아직 등록 안 된 부서일 수 있어요.</span></div>';
+    h += '<div class="orgx-team">기관 홈페이지 안내</div><div id="orgx-guide">' + _guideHtml(q) + '</div>';
     box.innerHTML = h;
+  }
+
+  // ── 기관 홈페이지 안내 (2026-12-16) — GAS org_guide(PubGuide.js) ──────
+  function _guideLoad(q) {
+    var sess = (typeof getSession === 'function') ? getSession() : '';
+    if (!sess) { _guide[q] = { err: '인증코드로 로그인하면 찾을 수 있어요' }; _paint(); return; }
+    _guide[q] = { busy: true };
+    _paint();
+    _post({ action: 'org_guide', session: sess, q: q }).then(function (d) {
+      if (d.reason === 'session_invalid') throw new Error('로그인이 풀렸어요 — 인증코드로 다시 로그인해 주세요');
+      if (!d.ok && d.reason !== 'needs_word') throw new Error(d.message || '응답 없음');
+      _guide[q] = { d: d };
+    }).catch(function (e) { console.error('[org] guide', e); _guide[q] = { err: String(e.message || e) }; })
+      .then(_paint);
+  }
+  function _guideHtml(q) {
+    var g = _guide[q], d = g && g.d;
+    var btn = function (t) { return '<button type="button" class="orgx-btn" data-ct="guide" data-q="' + esc(q) + '">' + t + '</button>'; };
+    if (!g) return btn('기관 홈페이지 안내에서 찾기') + '<div class="orgx-dim">서울시 · 구청 · 공사 · 공단 공식 홈페이지 부서 안내예요(받은 날 기준)</div>';
+    if (g.busy) return '<div class="orgx-dim">기관 홈페이지 안내에서 찾는 중이에요…</div>';
+    if (g.err) return '<div class="orgx-dim">' + esc(g.err) + '</div>' + btn('다시 찾기');
+    if (!d.ok) return '<div class="orgx-dim">' + esc(d.message) + '<br>부서 · 업무 낱말을 더해 주세요</div>';
+    var items = d.items || [], src = d.sources || {};
+    if (!items.length) return '<div class="orgx-dim">기관 홈페이지 안내에도 맞는 줄이 없어요</div>';
+    return (d.total > d.shown ? '<div class="orgx-dim">' + esc(d.total) + '줄 중 ' + esc(d.shown) + '줄 — 낱말을 더해 좁혀 보세요</div>' : '') +
+      '<div class="ct-box ct-guide">' + items.map(_guideRow).join('') + '</div>' +
+      '<div class="orgx-dim">' + Object.keys(src).map(function (o) {
+        var x = src[o], name = esc(o) + ' 홈페이지';
+        return (/^https?:\/\//i.test(x.url || '') ? '<a href="' + esc(x.url) + '" target="_blank" rel="noopener">' + name + '</a>' : name) +
+          [x.as_of && x.as_of + ' 기준', x.license, x.partial && '일부만'].filter(Boolean).map(function (t) { return ' · ' + esc(t); }).join('') + '<br>';
+      }).join('') + esc(d.note) + '</div>';
+  }
+  function _guideRow(i) {
+    var tel = _tel(i.tel), who = [i.role, i.name].filter(Boolean).join(' · ');
+    var codes = String(i.projects || '').split(',').map(function (c) { return c.trim(); }).filter(Boolean);
+    return '<div class="ct-p"><div class="ct-line"><div class="ct-gt"><b>' + esc(i.org) + '</b>' + (i.where ? ' · ' + esc(i.where) : '') + (who ? '<br>' + esc(who) : '') + '</div>' +
+      (i.tel ? (tel ? '<a class="ct-tel" href="' + tel + '">' + esc(i.tel) + '</a>' : '<span class="ct-tel">' + esc(i.tel) + '</span>') : '') + '</div>' +
+      (i.duties ? '<div class="orgx-dim">' + esc(i.duties) + '</div>' : '') +
+      (codes.length ? '<div class="ct-codes">' + codes.map(function (c) {
+        return Object.prototype.hasOwnProperty.call(_d.projects || {}, c) ? '<button type="button" class="orgx-chip" data-ct="pj" data-c="' + esc(c) + '">' + esc(c) + '</button>' : '<span class="orgx-dim">' + esc(c) + '</span>'; }).join('') + '</div>' : '') + '</div>';
   }
   function _pjBtns(codes) {
     return '<div class="ct-btns">' + codes.map(function (c) {
@@ -271,6 +314,7 @@ var OrgTab = (function () {
     if (act === 'all') { _all = b.getAttribute('data-o') === '1'; _open = {}; _paint(); return; }
     if (act === 'node') { _open[k] = b.getAttribute('data-o') !== '1'; _paint(); return; }
     if (act === 'person') { _openP[k] = !_openP[k]; _paint(); return; }
+    if (act === 'guide') { _guideLoad(b.getAttribute('data-q')); return; }
     if (act === 'edit') edit(k);
   }
   function onInput(v) { _q = v; clearTimeout(_timer); _timer = setTimeout(function () { _open = {}; _all = null; _paint(); }, 200); }
@@ -301,6 +345,7 @@ var OrgTab = (function () {
       '.ct-btns{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px}',
       '.ct-go{display:flex;flex-direction:column;gap:1px;min-height:48px;padding:8px 12px;border:1px solid rgba(0,0,0,.1);border-radius:10px;background:#fffdf9;font:inherit;text-align:left;cursor:pointer;color:var(--ink)}',
       '.ct-go b{font-size:13.5px}.ct-go span{font-size:12.5px;color:#7a6a55;line-height:1.4;word-break:keep-all;overflow-wrap:anywhere}.ct-go:hover{border-color:#3F7F86}',
+      '.ct-guide{width:auto}.ct-guide .ct-p{padding:6px}.ct-guide .ct-tel{white-space:normal}.ct-gt{flex:1;min-width:0;font-size:13.5px;line-height:1.5;overflow-wrap:anywhere}',
       /* 폰 — 같은 나무를 세로로 */
       '@media (max-width:760px){.ct{overflow-x:visible}.ct ul{padding-left:14px}.ct li{display:block}.ct li>ul{margin:2px 0 0}.ct ul ul>li::before{left:-8px;width:8px}.ct ul ul>li::after{left:-8px}.ct li>ul::before{display:none}',
       '.ct ul ul>li:first-child::after{top:-4px}.ct ul ul>li:only-child::after{display:block;top:-4px;height:26px}.ct ul ul>li:last-child:not(:only-child)::after{top:0}.ct-nd{max-width:100%;min-height:42px}.ct-box{width:auto}.ct-pb{min-height:44px}.ct-btns{grid-template-columns:1fr}}'
